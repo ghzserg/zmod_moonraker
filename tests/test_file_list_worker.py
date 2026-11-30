@@ -10,6 +10,7 @@ import time
 import types
 import unittest
 from unittest import mock
+from tornado import httpserver, netutil, web
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
@@ -19,7 +20,8 @@ package = importlib.util.module_from_spec(spec)
 sys.modules["moonraker"] = package
 spec.loader.exec_module(package)
 from moonraker.components.file_manager import file_manager as fm
-from moonraker.common import RequestType, WebRequest
+from moonraker.components.application import DynamicRequestHandler
+from moonraker.common import APIDefinition, BaseRemoteConnection, RequestType, TransportType, WebRequest
 from moonraker.eventloop import EventLoop
 from moonraker.server import Server
 from moonraker.utils.exceptions import ServerError
@@ -46,6 +48,7 @@ class FileListWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.manager.server = types.SimpleNamespace(error=ServerError)
         self.manager.event_loop = EventLoop()
         self.manager.file_list_lock = asyncio.Lock()
+        self.manager.file_scan_waiters = 0
         self.manager.file_paths = {"gcodes": str(self.root)}
         self.manager.full_access_roots = {"gcodes"}
         self.manager.reserved_paths = {}
@@ -222,7 +225,111 @@ class FileListWorkerTests(unittest.IsolatedAsyncioTestCase):
         queued.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await queued
+        self.assertEqual(self.manager.file_scan_waiters, 0)
         self.manager.file_list_lock.release()
+        self.assertEqual((await self.request())[0]["path"], "part.gcode")
+
+    async def test_shared_queue_is_bounded_and_recovers(self):
+        await self.manager.file_list_lock.acquire()
+        tasks = [asyncio.create_task(self.request() if i % 2 else self.directory())
+                 for i in range(8)]
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(self.manager.file_scan_waiters, 8)
+            for request in (self.request, self.directory):
+                with self.assertRaises(ServerError) as ctx:
+                    await request()
+                self.assertEqual(ctx.exception.status_code, 503)
+            tasks[0].cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await tasks[0]
+            self.assertEqual(self.manager.file_scan_waiters, 7)
+        finally:
+            self.manager.file_list_lock.release()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(self.manager.file_scan_waiters, 0)
+        self.assertEqual((await self.request())[0]["path"], "part.gcode")
+
+    async def test_closed_remote_connection_skips_queued_scan(self):
+        conn = BaseRemoteConnection.__new__(BaseRemoteConnection)
+        conn.is_closed = False
+        request = WebRequest("/server/files/list", {}, RequestType.GET, conn)
+        await self.manager.file_list_lock.acquire()
+        task = asyncio.create_task(self.manager._handle_filelist_request(request))
+        try:
+            await asyncio.sleep(0)
+            self.assertEqual(self.manager.file_scan_waiters, 1)
+            conn.is_closed = True
+            with mock.patch.object(fm.FileManager, "get_file_list") as scan:
+                self.manager.file_list_lock.release()
+                with self.assertRaises(ServerError) as ctx:
+                    await asyncio.wait_for(task, 2)
+                self.assertEqual(ctx.exception.status_code, 499)
+                scan.assert_not_called()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if self.manager.file_list_lock.locked():
+                    self.manager.file_list_lock.release()
+        self.assertEqual(self.manager.file_scan_waiters, 0)
+        self.assertEqual((await self.request())[0]["path"], "part.gcode")
+
+    async def test_http_disconnect_skips_queued_scan(self):
+        closed = asyncio.Event()
+        finished = asyncio.Event()
+        manager = self.manager
+
+        class Handler(DynamicRequestHandler):
+            def on_connection_close(self):
+                super().on_connection_close()
+                closed.set()
+
+        async def callback(request):
+            try:
+                return await manager._handle_filelist_request(request)
+            finally:
+                finished.set()
+
+        endpoint = "/server/files/list"
+        api = APIDefinition(endpoint, endpoint, [], RequestType.GET,
+                            TransportType.HTTP, callback, False)
+        server = types.SimpleNamespace(lookup_component=lambda *args: None,
+                                       is_verbose_enabled=lambda: False)
+        app = web.Application([(endpoint, Handler, {"api_definition": api})],
+                              server=server)
+        sockets = netutil.bind_sockets(0, "127.0.0.1")
+        http = httpserver.HTTPServer(app)
+        http.add_sockets(sockets)
+        await manager.file_list_lock.acquire()
+        writer = None
+        released = False
+        try:
+            _, writer = await asyncio.open_connection(
+                "127.0.0.1", sockets[0].getsockname()[1])
+            writer.write(b"GET /server/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            deadline = asyncio.get_running_loop().time() + 2
+            while manager.file_scan_waiters != 1:
+                self.assertLess(asyncio.get_running_loop().time(), deadline)
+                await asyncio.sleep(.005)
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(closed.wait(), 2)
+            with mock.patch.object(fm.FileManager, "get_file_list") as scan:
+                manager.file_list_lock.release()
+                released = True
+                await asyncio.wait_for(finished.wait(), 2)
+                scan.assert_not_called()
+        finally:
+            if not released:
+                manager.file_list_lock.release()
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            http.stop()
+            await http.close_all_connections()
+        self.assertEqual(manager.file_scan_waiters, 0)
         self.assertEqual((await self.request())[0]["path"], "part.gcode")
 
     async def test_worker_failure_releases_lock_and_propagates(self):
@@ -413,6 +520,7 @@ class FileListWorkerLoopShutdownTests(unittest.TestCase):
                 loop.set_exception_handler(lambda _loop, context: errors.append(context))
                 manager.event_loop = EventLoop()
                 manager.file_list_lock = asyncio.Lock()
+                manager.file_scan_waiters = 0
                 task = asyncio.create_task(manager._handle_filelist_request(
                     WebRequest("/server/files/list", {"root": "gcodes"}, RequestType.GET)
                 ))

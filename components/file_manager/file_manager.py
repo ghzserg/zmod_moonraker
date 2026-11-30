@@ -71,6 +71,7 @@ class FileManager:
         self.full_access_roots: Set[str] = set()
         self.file_paths: Dict[str, str] = {}
         self.file_list_lock = asyncio.Lock()
+        self.file_scan_waiters = 0
         self.ignore_dirs = set(config.getlist("ignore_dirs", [
             ".git", ".mod", ".zmod", ".shell", "printer_data", "log",
             "plugins", "mod", "mod_data", "base"
@@ -422,12 +423,26 @@ class FileManager:
                                        web_request: WebRequest
                                        ) -> List[Dict[str, Any]]:
         root = web_request.get_str('root', "gcodes")
-        flist = await self._run_file_scan("get_file_list", root, True)
+        flist = await self._run_file_scan(web_request, "get_file_list", root, True)
         return cast(List[Dict[str, Any]], flist)
 
-    async def _run_file_scan(self, method: str, *args: Any) -> Any:
-        await self.file_list_lock.acquire()
+    async def _run_file_scan(
+        self, web_request: WebRequest, method: str, *args: Any
+    ) -> Any:
+        if web_request.is_client_closed():
+            raise self.server.error("Client disconnected", 499)
+        # Один активный обход и не более восьми ожидающих запросов.
+        # Не создаём снимки и задачи executor до получения блокировки.
+        if self.file_scan_waiters >= 8:
+            raise self.server.error("File scan queue is full", 503)
+        self.file_scan_waiters += 1
         try:
+            await self.file_list_lock.acquire()
+        finally:
+            self.file_scan_waiters -= 1
+        try:
+            if web_request.is_client_closed():
+                raise self.server.error("Client disconnected", 499)
             # A scan must not starve Klippy's socket reader.  Snapshot the
             # mutable path/permission tables before leaving the event loop.
             scanner = copy(self)
@@ -448,8 +463,17 @@ class FileManager:
             raise
         # Cancelling a disconnected request cannot stop a running thread.
         # Release only when that worker actually exits, including on error.
-        future.add_done_callback(lambda _: self.file_list_lock.release())
-        return await asyncio.shield(future)
+        def scan_done(fut: asyncio.Future) -> None:
+            self.file_list_lock.release()
+            # Получаем исключение даже после отключения клиента.
+            if not fut.cancelled():
+                fut.exception()
+
+        future.add_done_callback(scan_done)
+        result = await asyncio.shield(future)
+        if web_request.is_client_closed():
+            raise self.server.error("Client disconnected", 499)
+        return result
 
     async def _handle_metadata_request(self,
                                        web_request: WebRequest
@@ -543,7 +567,7 @@ class FileManager:
         if req_type == RequestType.GET:
             is_extended = web_request.get_boolean('extended', False)
             return await self._run_file_scan(
-                "_scan_directory", directory, is_extended
+                web_request, "_scan_directory", directory, is_extended
             )
         root, dir_path = self._convert_request_path(directory)
         async with self.sync_lock:
