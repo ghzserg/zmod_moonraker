@@ -835,7 +835,10 @@ class FileManager:
                 continue
             if not os.path.exists(full_path):
                 continue
-            path_info = self.get_path_info(full_path, root)
+            try:
+                path_info = self.get_path_info(full_path, root)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
             if os.path.isdir(full_path):
                 path_info['dirname'] = fname
                 flist['dirs'].append(path_info)
@@ -1106,9 +1109,10 @@ class FileManager:
                 if dname in self.ignore_dirs:
                     continue
                 full_path = os.path.join(dir_path, dname)
-                if not os.path.exists(full_path):
+                try:
+                    st = os.stat(full_path)
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-                st = os.stat(full_path)
                 key = (st.st_dev, st.st_ino)
                 if key not in visited_dirs:
                     visited_dirs.add(key)
@@ -1123,7 +1127,10 @@ class FileManager:
                 if not os.path.exists(full_path):
                     continue
                 fname = full_path[len(path) + 1:]
-                finfo = self.get_path_info(full_path, root)
+                try:
+                    finfo = self.get_path_info(full_path, root)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
                 filelist[fname] = finfo
         if list_format:
             flist: List[Dict[str, Any]] = []
@@ -1498,9 +1505,10 @@ class BaseFileSystemObserver:
             parent_dir = pathlib.Path(parent)
             for dname in dirs:
                 dir_path = parent_dir.joinpath(dname)
-                if not dir_path.exists():
+                try:
+                    st = dir_path.stat()
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-                st = dir_path.stat()
                 key = (st.st_dev, st.st_ino)
                 if key not in visited_dirs:
                     visited_dirs.add(key)
@@ -1642,14 +1650,17 @@ class InotifyNode:
         self.pending_deleted_children.clear()
 
     def scan_node(self,
-                  visited_dirs: Set[Tuple[int, int]] = set()
+                  visited_dirs: Optional[Set[Tuple[int, int]]] = None
                   ) -> List[asyncio.Event]:
+        if visited_dirs is None:
+            visited_dirs = set()
         dir_path = self.get_path()
         st = os.stat(dir_path)
-        if st in visited_dirs:
+        key = (st.st_dev, st.st_ino)
+        if key in visited_dirs:
             return []
         metadata_events: List[asyncio.Event] = []
-        visited_dirs.add((st.st_dev, st.st_ino))
+        visited_dirs.add(key)
         for fname in os.listdir(dir_path):
             item_path = os.path.join(dir_path, fname)
             if os.path.isdir(item_path):
