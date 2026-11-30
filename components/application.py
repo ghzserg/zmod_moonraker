@@ -502,6 +502,11 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
         self.server: Server = self.settings['server']
         self.auth_required: bool = True
         self.cors_enabled = False
+        self.is_closed = False
+
+    def on_connection_close(self) -> None:
+        self.is_closed = True
+        super().on_connection_close()
 
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
@@ -712,7 +717,8 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         try:
             ip = parse_ip_address(self.request.remote_ip)
             result = await self.api_defintion.request(
-                args, req_type, transport, ip, self.current_user
+                args, req_type, transport, ip, self.current_user,
+                connection_closed=lambda: self.is_closed
             )
         except ServerError as e:
             if self.server.is_verbose_enabled():

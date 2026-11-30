@@ -225,10 +225,12 @@ class APIDefinition:
         request_type: RequestType,
         transport: Optional[APITransport] = None,
         ip_addr: Optional[IPAddress] = None,
-        user: Optional[UserInfo] = None
+        user: Optional[UserInfo] = None,
+        connection_closed: Optional[Callable[[], bool]] = None
     ) -> Coroutine:
         return self.callback(
-            WebRequest(self.endpoint, args, request_type, transport, ip_addr, user)
+            WebRequest(self.endpoint, args, request_type, transport, ip_addr,
+                       user, connection_closed)
         )
 
     @property
@@ -532,7 +534,8 @@ class WebRequest:
         request_type: RequestType = RequestType(0),
         transport: Optional[APITransport] = None,
         ip_addr: Optional[IPAddress] = None,
-        user: Optional[UserInfo] = None
+        user: Optional[UserInfo] = None,
+        connection_closed: Optional[Callable[[], bool]] = None
     ) -> None:
         self.endpoint = endpoint
         self.args = args
@@ -540,6 +543,13 @@ class WebRequest:
         self.request_type = request_type
         self.ip_addr: Optional[IPAddress] = ip_addr
         self.current_user = user
+        self.connection_closed = connection_closed
+
+    def is_client_closed(self) -> bool:
+        # HTTP-запрос может быть связан с независимым WebSocket.
+        if self.connection_closed is not None:
+            return self.connection_closed()
+        return bool(getattr(self.transport, "is_closed", False))
 
     def get_endpoint(self) -> str:
         return self.endpoint
