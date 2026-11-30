@@ -117,11 +117,13 @@ class GitDeploy(AppDeploy):
                                 plugin_enabled = True
                                 break
                 except OSError as e:
-                    self.log_warning(f"Cannot read {cfg_path}: {e}")
+                    logging.warning("%sCannot read %s: %s", self.prefix, cfg_path, e)
 
             update_script_path = self.path.joinpath("update.sh")
             if plugin_enabled and update_script_path.is_file():
-                self.log_info(f"Update script found at {update_script_path}, executing...")
+                self.log_info(
+                    f"Update script found at {update_script_path}, executing..."
+                )
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         str(update_script_path),
@@ -132,7 +134,9 @@ class GitDeploy(AppDeploy):
                     stdout, stderr = await proc.communicate()
 
                     if proc.returncode != 0:
-                        self.log_info(f"Update script failed with return code {proc.returncode}")
+                        self.log_info(
+                            f"Update script failed with return code {proc.returncode}"
+                        )
                         if stderr:
                             self.log_info(f"Stderr: {stderr.decode()}")
                         if stdout:
@@ -145,7 +149,7 @@ class GitDeploy(AppDeploy):
                 except Exception as e:
                     self.log_info(f"Error executing update script: {e}")
 
-        if self.name=="zmod" or self.name=="Z-Mod" or self.name=="moon" or self.name=="klippy":
+        if self.name in ("zmod", "Z-Mod", "moon", "klippy"):
             subprocess.run(["/bin/sudo", "systemctl", "reboot"])
         self.notify_status("Update Finished...", is_complete=True)
         return True

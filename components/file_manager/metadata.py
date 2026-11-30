@@ -209,7 +209,8 @@ class BaseSlicer(metaclass=SlicerType):
     def from_file(cls, file_path: str, plate_index: Optional[int] = None) -> BaseSlicer:
         if file_path.lower().endswith('.3mf'):
             return ThreeMFProject(
-                file_path, os.path.getsize(file_path), "PK\x03\x04", "3MF Project", "1.0",
+                file_path, os.path.getsize(file_path), "PK\x03\x04",
+                "3MF Project", "1.0",
                 plate_index=plate_index
             )
         header = tail = ""
@@ -1215,6 +1216,7 @@ class KiriMoto(BaseSlicer):
             r"; firstLayerBedTemp = (%F)", self.header_data
         )
 
+
 GCODE_ROOT: Optional[str] = None
 
 def _analyze_gcode_file(path: str) -> Dict[str, Any]:
@@ -1246,13 +1248,27 @@ class ThreeMFProject(BaseSlicer):
             return "3MF Project", "1.0"
         return None
 
-    def parse_thumbnails(self) -> Optional[List[Dict[str, Any]]]: return self.parser.parse_thumbnails()
-    def parse_estimated_time(self) -> Optional[float]: return self.parser.parse_estimated_time()
-    def parse_filament_weight_total(self) -> Optional[float]: return self.parser.parse_filament_weight_total()
-    def parse_printer_model(self) -> Optional[str]: return self.parser.parse_printer_model()
-    def parse_nozzle_diameter(self) -> Optional[float]: return self.parser.parse_nozzle_diameter()
-    def parse_filament_type(self) -> Optional[str]: return self.parser.parse_filament_type()
-    def parse_filament_colors(self) -> Optional[List[str]]: return self.parser.parse_filament_colors()
+    def parse_thumbnails(self) -> Optional[List[Dict[str, Any]]]:
+        return self.parser.parse_thumbnails()
+
+    def parse_estimated_time(self) -> Optional[float]:
+        return self.parser.parse_estimated_time()
+
+    def parse_filament_weight_total(self) -> Optional[float]:
+        return self.parser.parse_filament_weight_total()
+
+    def parse_printer_model(self) -> Optional[str]:
+        return self.parser.parse_printer_model()
+
+    def parse_nozzle_diameter(self) -> Optional[float]:
+        return self.parser.parse_nozzle_diameter()
+
+    def parse_filament_type(self) -> Optional[str]:
+        return self.parser.parse_filament_type()
+
+    def parse_filament_colors(self) -> Optional[List[str]]:
+        return self.parser.parse_filament_colors()
+
 
 PPC_REGEX = (
     r"^; Pre-Processed for Cancel-Object support "

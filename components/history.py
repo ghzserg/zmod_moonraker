@@ -577,7 +577,6 @@ class History:
         self, job: Dict[str, Any], job_id: str
     ) -> Dict[str, Any]:
         fm = self.file_manager
-        mtime = job.get("metadata", {}).get("modified", None)
         job["exists"] = fm.check_file_exists("gcodes", job['filename'])
         job["job_id"] = job_id
         job.pop("instance_id", None)

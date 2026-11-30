@@ -140,14 +140,16 @@ class DataStore:
     ) -> Dict[str, Dict[str, List[Optional[float]]]]:
         found = False
         with open('/etc/os-release') as file:
-          for line in file:
-            if re.search('VERSION_CODENAME="Adventurer5MPro ', line):
-              found = True
-              break
+            for line in file:
+                if re.search('VERSION_CODENAME="Adventurer5MPro ', line):
+                    found = True
+                    break
         include_monitors = web_request.get_boolean("include_monitors", False)
         store = {}
         for name, sensor in self.temperature_store.items():
-            if name == "temperature_sensor cutValue" or name == "temperature_sensor filamentValue":
+            if name in (
+                "temperature_sensor cutValue", "temperature_sensor filamentValue"
+            ):
                 continue
             if name == "temperature_sensor tvocValue" and found:
                 continue

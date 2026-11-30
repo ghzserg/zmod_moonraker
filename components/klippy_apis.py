@@ -57,7 +57,7 @@ class KlippyAPI(APITransport):
 
         # FF5M Fix Print Bug
         self.server.register_endpoint(
-             "/printer/objects/list", RequestType.GET,
+            "/printer/objects/list", RequestType.GET,
             self._get_object_list
         )
         # END FF5M Fix Print Bug
@@ -103,7 +103,9 @@ class KlippyAPI(APITransport):
         user = web_request.get_current_user()
         plateindex: Optional[str] = web_request.get_str('plateindex', None)
         tools: Optional[str] = web_request.get_str('tools', None)
-        return await self.start_print(filename, user=user, plateindex=plateindex, tools=tools)
+        return await self.start_print(
+            filename, user=user, plateindex=plateindex, tools=tools
+        )
 
     async def _gcode_restart(self, web_request: WebRequest) -> str:
         return await self.do_restart("RESTART")
@@ -172,10 +174,10 @@ class KlippyAPI(APITransport):
         # FF5M Fix Print Bug
         found = False
         with open('/opt/config/printer.cfg') as file:
-          for line in file:
-            if re.search('display_off.cfg', line):
-              found = True
-              break
+            for line in file:
+                if re.search('display_off.cfg', line):
+                    found = True
+                    break
         # Если работаем в режиме без экрана
         if found:
             script = f'_ZSDCARD_PRINT_FILE FILENAME="{filename}"'
@@ -189,7 +191,9 @@ class KlippyAPI(APITransport):
                 pass
         if tools:
             script += ' SILENT=1 AUTO_ASSIGN=0' + ''.join(
-                f' T{i}={int(s)}' for i, s in enumerate(tools.split(',')) if s.strip().isdigit())
+                f' T{i}={int(s)}' for i, s in enumerate(tools.split(','))
+                if s.strip().isdigit()
+            )
         # END FF5M Fix Print Bug
         if wait_klippy_started:
             await self.klippy.wait_started()
@@ -276,12 +280,14 @@ class KlippyAPI(APITransport):
         self, web_request: WebRequest
     ):
         result = await self.get_object_list(default=None)
+        if result is None:
+            return {"objects": result}
         found = False
         with open('/etc/os-release') as file:
-          for line in file:
-            if re.search('VERSION_CODENAME="Adventurer5MPro ', line):
-              found = True
-              break
+            for line in file:
+                if re.search('VERSION_CODENAME="Adventurer5MPro ', line):
+                    found = True
+                    break
         if 'output_pin level_h1' in result:
             result.remove('output_pin level_h1')
         if 'output_pin level_h2' in result:
