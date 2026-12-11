@@ -279,9 +279,18 @@ class KlippyAPI(APITransport):
     async def _get_object_list(
         self, web_request: WebRequest
     ):
-        result = await self.get_object_list(default=None)
+        # Не выдаём список до завершения регистрации методов Klipper.
+        # RPC-методы могут остаться зарегистрированными после переподключения.
+        rpc = self.server.lookup_component("jsonrpc")
+        if (
+            not self.klippy.is_connected() or
+            not self.klippy.state.startup_complete() or
+            rpc.get_method("printer.objects.subscribe") is None
+        ):
+            raise self.server.error("Klippy subscription not available", 503)
+        result = await self.get_object_list()
         if result is None:
-            return {"objects": result}
+            raise self.server.error("Klippy object list not available", 503)
         found = False
         with open('/etc/os-release') as file:
             for line in file:
