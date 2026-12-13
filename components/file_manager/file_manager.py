@@ -514,10 +514,11 @@ class FileManager:
                     self.gcode_metadata.get(requested_file, {}) or {}
                 )
                 plate_index = old_md.get('plate_index')
-            # remove metadata and force a rescan
-            ret = self.gcode_metadata.remove_file_metadata(requested_file)
-            if ret is not None:
-                await ret
+            if web_request.get_boolean('force', True):
+                # remove metadata and force a rescan
+                ret = self.gcode_metadata.remove_file_metadata(requested_file)
+                if ret is not None:
+                    await ret
             path_info = self.get_path_info(gcpath, "gcodes")
             evt = self.gcode_metadata.parse_metadata(
                 requested_file, path_info, plate_index=plate_index
