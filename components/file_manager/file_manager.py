@@ -483,6 +483,27 @@ class FileManager:
         requested_file: str = web_request.get_str('filename')
         metadata: Optional[Dict[str, Any]]
         metadata = self.gcode_metadata.get(requested_file, None)
+        if metadata is None and not self.fs_observer.has_fast_observe:
+            job_state: JobState = self.server.lookup_component("job_state")
+            stats = job_state.get_last_stats()
+            # Родная прошивка может создать G-code уже перед печатью.
+            if (stats.get("filename") == requested_file and
+                    stats.get("state") in ("printing", "paused")):
+                relpath = pathlib.Path(requested_file)
+                if (not relpath.is_absolute() and ".." not in relpath.parts
+                        and relpath.suffix in (".gcode", ".g", ".gco", ".nc")):
+                    root = pathlib.Path(self.file_paths["gcodes"]).resolve()
+                    gcpath = root.joinpath(relpath)
+                    if root in gcpath.resolve().parents and gcpath.is_file():
+                        path_info = self.get_path_info(gcpath, "gcodes", False)
+                        if path_info["permissions"] and path_info["size"] > 0:
+                            # Не изменяем файл, который уже печатается.
+                            path_info["metadata_only"] = True
+                            evt = self.gcode_metadata.parse_metadata(
+                                requested_file, path_info)
+                            await evt.wait()
+                            metadata = self.gcode_metadata.get(
+                                requested_file, None)
         if metadata is None:
             raise self.server.error(
                 f"Metadata not available for <{requested_file}>", 404)
@@ -2718,7 +2739,8 @@ class MetadataStorage:
             while retries:
                 try:
                     await self._run_extract_metadata(
-                        fname, ufp_path, plate_index)
+                        fname, ufp_path, plate_index,
+                        metadata_only=path_info.get("metadata_only", False))
                 except Exception:
                     logging.exception("Error running extract_metadata.py")
                     retries -= 1
@@ -2745,24 +2767,25 @@ class MetadataStorage:
     async def _run_extract_metadata(self,
                                     filename: str,
                                     ufp_path: Optional[str],
-                                    plate_index: Optional[int] = None
+                                    plate_index: Optional[int] = None,
+                                    metadata_only: bool = False
                                     ) -> None:
         # Escape single quotes in the file name so that it may be
         # properly loaded
         config: Dict[str, Any] = {
             "filename": filename,
             "gcode_dir": self.gc_path,
-            "check_objects": self.enable_object_proc,
+            "check_objects": self.enable_object_proc and not metadata_only,
             "ufp_path": ufp_path,
-            "processors": list(self.processors.values()),
+            "processors": [] if metadata_only else list(self.processors.values()),
             "plate_index": plate_index,
         }
         timeout = self.default_metadata_parser_timeout
-        if ufp_path is not None or self.enable_object_proc:
+        if ufp_path is not None or config["check_objects"]:
             timeout = max(timeout, 300.)
-        if self.processors:
+        if config["processors"]:
             proc_timeout = sum(
-                [proc.get("timeout", 0) for proc in self.processors.values()]
+                [proc.get("timeout", 0) for proc in config["processors"]]
             )
             timeout = max(timeout, proc_timeout)
         eventloop = self.server.get_event_loop()
