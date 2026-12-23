@@ -14,8 +14,9 @@ from ..common import (
     WebRequest,
     BaseRemoteConnection,
     TransportType,
+    ConnInfo
 )
-from ..utils import ServerError, parse_ip_address, check_request_proxied
+from ..utils.exceptions import ServerError
 
 # Annotation imports
 from typing import (
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from .application import MoonrakerApp
     from .extensions import ExtensionManager
     from .authorization import Authorization
-    from ..utils import IPAddress
+    from types import TracebackType
     ConvType = Union[str, bool, float, int]
     ArgVal = Union[None, int, float, bool, str]
     RPCCallback = Callable[..., Coroutine]
@@ -89,7 +90,7 @@ class WebsocketManager:
         sc = web_request.get_client_connection()
         assert sc is not None
         if sc.identified:
-            raise self.server.error(
+            raise ServerError(
                 f"Connection already identified: {sc.client_data}"
             )
         name = web_request.get_str("client_name")
@@ -102,7 +103,7 @@ class WebsocketManager:
         )
 
         if client_type not in CLIENT_TYPES:
-            raise self.server.error(f"Invalid Client Type: {client_type}")
+            raise ServerError(f"Invalid Client Type: {client_type}")
         sc.client_data = {
             "name": name,
             "version": version,
@@ -236,13 +237,13 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
 
     def initialize(self) -> None:
         self.on_create(self.settings['server'])
-        self._ip_addr = parse_ip_address(self.request.remote_ip)
+        self._conn_info = ConnInfo.from_request(self)
         self.last_pong_time: float = self.eventloop.get_loop_time()
-        self.cors_allowed: bool = False
+        self.origin_allowed: bool = True
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return self._ip_addr
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     @property
     def hostname(self) -> str:
@@ -256,9 +257,8 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
         self.set_nodelay(True)
         self._connected_time = self.eventloop.get_loop_time()
         agent = self.request.headers.get("User-Agent", "")
-        is_proxy = check_request_proxied(self.request)
         logging.info(f"Websocket Opened: ID: {self.uid}, "
-                     f"Proxied: {is_proxy}, "
+                     f"Proxied: {self._conn_info.is_proxied}, "
                      f"User Agent: {agent}, "
                      f"Host Name: {self.hostname}")
         self.wsm.add_client(self)
@@ -303,9 +303,7 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
                 f"Error sending data over websocket: {self.uid}")
 
     def check_origin(self, origin: str) -> bool:
-        if not super(WebSocket, self).check_origin(origin):
-            return self.cors_allowed
-        return True
+        return self.origin_allowed
 
     def on_user_logout(self, user: str) -> bool:
         if super().on_user_logout(user):
@@ -317,25 +315,43 @@ class WebSocket(WebSocketHandler, BaseRemoteConnection):
     async def prepare(self) -> None:
         max_conns = self.settings["max_websocket_connections"]
         if self.__class__.connection_count >= max_conns:
-            raise self.server.error(
+            raise ServerError(
                 "Maximum Number of Websocket Connections Reached"
             )
-        auth: AuthComp = self.server.lookup_component('authorization', None)
-        if auth is not None:
-            try:
-                self._user_info = await auth.authenticate_request(self.request)
-            except Exception as e:
-                logging.info(f"Websocket Failed Authentication: {e}")
-                self._user_info = None
-                self._need_auth = True
-            if "Origin" in self.request.headers:
-                origin = self.request.headers.get("Origin")
-            else:
-                origin = self.request.headers.get("Sec-Websocket-Origin", None)
-            self.cors_allowed = await auth.check_cors(origin)
+        auth: Authorization = self.server.lookup_component('authorization')
+        self._user_info = await auth.authenticate_request(
+            self.request, self._conn_info, auth_required=False
+        )
+        if self._user_info is None:
+            logging.info("Websocket Failed Authentication")
+            self._need_auth = True
+        if not self._conn_info.is_same_origin:
+            self.origin_allowed = await auth.check_cors(self._conn_info.origin)
 
     def close_socket(self, code: int, reason: str) -> None:
         self.close(code, reason)
+
+    def _handle_request_exception(self, e: BaseException) -> None:
+        if isinstance(e, ServerError):
+            err = HTTPError(e.status_code, str(e))
+            err.__cause__ = e
+            e = err
+        return super()._handle_request_exception(e)
+
+    def log_exception(
+        self,
+        typ: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None
+    ) -> None:
+        # debug log the traceback of the exception arose from a ServerError
+        if value and isinstance(value, ServerError):
+            logging.debug(
+                "HTTP Request Error",
+                exc_info=(typ, value, tb)  # type: ignore
+            )
+        else:
+            super().log_exception(typ, value, tb)
 
 class BridgeSocket(WebSocketHandler):
     def initialize(self) -> None:
@@ -343,17 +359,17 @@ class BridgeSocket(WebSocketHandler):
         self.wsm: WebsocketManager = self.server.lookup_component("websockets")
         self.eventloop = self.server.get_event_loop()
         self.uid = id(self)
-        self._ip_addr = parse_ip_address(self.request.remote_ip)
+        self._conn_info = ConnInfo.from_request(self)
         self.last_pong_time: float = self.eventloop.get_loop_time()
         self.is_closed = False
         self.klippy_writer: Optional[asyncio.StreamWriter] = None
         self.klippy_write_buf: List[bytes] = []
         self.klippy_queue_busy: bool = False
-        self.cors_allowed: bool = False
+        self.origin_allowed: bool = True
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return self._ip_addr
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     @property
     def hostname(self) -> str:
@@ -364,9 +380,8 @@ class BridgeSocket(WebSocketHandler):
         self.set_nodelay(True)
         self._connected_time = self.eventloop.get_loop_time()
         agent = self.request.headers.get("User-Agent", "")
-        is_proxy = check_request_proxied(self.request)
         logging.info(f"Bridge Socket Opened: ID: {self.uid}, "
-                     f"Proxied: {is_proxy}, "
+                     f"Proxied: {self._conn_info.is_proxied}, "
                      f"User Agent: {agent}, "
                      f"Host Name: {self.hostname}")
         self.wsm.add_bridge_connection(self)
@@ -452,30 +467,26 @@ class BridgeSocket(WebSocketHandler):
             self.close_socket(1001, "Klippy Disconnected")
 
     def check_origin(self, origin: str) -> bool:
-        if not super().check_origin(origin):
-            return self.cors_allowed
-        return True
+        return self.origin_allowed
 
     # Check Authorized User
     async def prepare(self) -> None:
         max_conns = self.settings["max_websocket_connections"]
         if WebSocket.connection_count >= max_conns:
-            raise self.server.error(
+            raise ServerError(
                 "Maximum Number of Bridge Connections Reached"
             )
-        auth: AuthComp = self.server.lookup_component("authorization", None)
-        if auth is not None:
-            self.current_user = await auth.authenticate_request(self.request)
-            if "Origin" in self.request.headers:
-                origin = self.request.headers.get("Origin")
-            else:
-                origin = self.request.headers.get("Sec-Websocket-Origin", None)
-            self.cors_allowed = await auth.check_cors(origin)
+        auth: Authorization = self.server.lookup_component("authorization")
+        self.current_user = await auth.authenticate_request(
+            self.request, self._conn_info
+        )
+        if not self._conn_info.is_same_origin:
+            self.origin_allowed = await auth.check_cors(self._conn_info.origin)
         kconn: Klippy = self.server.lookup_component("klippy_connection")
         try:
             reader, writer = await kconn.open_klippy_connection()
-        except ServerError as err:
-            raise HTTPError(err.status_code, str(err)) from None
+        except (asyncio.CancelledError, ServerError):
+            raise
         except Exception as e:
             raise HTTPError(503, "Failed to open connection to Klippy") from e
         self.klippy_writer = writer
@@ -483,6 +494,28 @@ class BridgeSocket(WebSocketHandler):
 
     def close_socket(self, code: int, reason: str) -> None:
         self.close(code, reason)
+
+    def _handle_request_exception(self, e: BaseException) -> None:
+        if isinstance(e, ServerError):
+            err = HTTPError(e.status_code, str(e))
+            err.__cause__ = e
+            e = err
+        return super()._handle_request_exception(e)
+
+    def log_exception(
+        self,
+        typ: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None
+    ) -> None:
+        # debug log the traceback of the exception arose from a ServerError
+        if value and isinstance(value, ServerError):
+            logging.debug(
+                "HTTP Request Error",
+                exc_info=(typ, value, tb)  # type: ignore
+            )
+        else:
+            super().log_exception(typ, value, tb)
 
 def load_component(config: ConfigHelper) -> WebsocketManager:
     return WebsocketManager(config)

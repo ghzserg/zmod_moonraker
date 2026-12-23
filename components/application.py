@@ -23,13 +23,8 @@ from tornado.routing import Rule, PathMatches, RuleRouter
 from tornado.http1connection import HTTP1Connection
 from tornado.httpserver import HTTPServer
 from tornado.log import access_log
-from ..utils import (
-    ServerError,
-    source_info,
-    parse_ip_address,
-    get_proxy_ip,
-    check_request_proxied
-)
+from ..utils import source_info
+from ..utils.exceptions import ServerError, CORSError
 from ..common import (
     JsonRPC,
     WebRequest,
@@ -37,7 +32,8 @@ from ..common import (
     APITransport,
     TransportType,
     RequestType,
-    KlippyState
+    KlippyState,
+    ConnInfo
 )
 from ..utils import json_wrapper as jsonw
 from streaming_form_data import StreamingFormDataParser, ParseFailedException
@@ -64,7 +60,6 @@ if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
     from ..common import UserInfo
     from .klippy_connection import KlippyConnection as Klippy
-    from ..utils import IPAddress
     from .websockets import WebsocketManager, WebSocket
     from .file_manager.file_manager import FileManager
     from .announcements import Announcements
@@ -72,8 +67,8 @@ if TYPE_CHECKING:
     from io import BufferedReader
     from .authorization import Authorization
     from .template import TemplateFactory, JinjaTemplate
+    from types import TracebackType
     MessageDelgate = Optional[HTTPMessageDelegate]
-    AuthComp = Optional[Authorization]
     APICallback = Callable[[WebRequest], Coroutine]
 
 # mypy: disable-error-code="attr-defined,name-defined"
@@ -89,7 +84,7 @@ class MutableRouter(RuleRouter):
     def __init__(self, application: tornado.web.Application) -> None:
         self.application = application
         self.pattern_to_rule: Dict[str, Rule] = {}
-        super(MutableRouter, self).__init__(None)
+        super().__init__(None)
 
     def get_target_delegate(self,
                             target: Any,
@@ -100,7 +95,7 @@ class MutableRouter(RuleRouter):
             return self.application.get_handler_delegate(
                 request, target, **target_params
             )
-        return super(MutableRouter, self).get_target_delegate(
+        return super().get_target_delegate(
             target, request, **target_params)
 
     def has_rule(self, pattern: str) -> bool:
@@ -129,12 +124,14 @@ class PrimaryRouter(MutableRouter):
     def __init__(self, config: ConfigHelper) -> None:
         server = config.get_server()
         max_ws_conns = config.getint('max_websocket_connections', MAX_WS_CONNS_DEFAULT)
+        use_xheaders = config.getboolean("use_xheaders", True)
         self.verbose_logging = server.is_verbose_enabled()
         tornado_ver = tornado.version_info
         app_args: Dict[str, Any] = {
             'serve_traceback': self.verbose_logging,
             'websocket_ping_interval': None if tornado_ver < (6, 5) else 10.,
             'server': server,
+            'use_xheaders': use_xheaders,
             'max_websocket_connections': max_ws_conns,
             'log_function': self.log_request
         }
@@ -172,11 +169,14 @@ class PrimaryRouter(MutableRouter):
         username = "No User"
         if user is not None:
             username = user.username
-        proxy_ip = get_proxy_ip(req)
-        if proxy_ip is not None and check_request_proxied(req):
-            summary = f"{req.method} {req.uri} ({req.remote_ip} via {proxy_ip})"
+        conn_info = getattr(handler, "conn_info", None)
+        if conn_info is None:
+            conn_info = ConnInfo.from_request(handler)
+        if conn_info.is_proxied:
+            proxy_ip = conn_info.proxy_addr
+            summary = f"{req.method} {req.uri} ({conn_info.address} via {proxy_ip})"
         else:
-            summary = f"{req.method} {req.uri} ({req.remote_ip})"
+            summary = f"{req.method} {req.uri} ({conn_info.address})"
         log_method(
             f"{status_code} {summary} [{username}] {request_time:.2f}ms"
         )
@@ -193,10 +193,10 @@ class InternalTransport(APITransport):
         rpc: JsonRPC = self.server.lookup_component("jsonrpc")
         method_info = rpc.get_method(method_name)
         if method_info is None:
-            raise self.server.error(f"No method {method_name} available")
+            raise ServerError(f"No method {method_name} available")
         req_type, api_definition = method_info
         if TransportType.INTERNAL not in api_definition.transports:
-            raise self.server.error(f"No method {method_name} available")
+            raise ServerError(f"No method {method_name} available")
         args = request_arguments or kwargs
         return await api_definition.request(args, req_type, self)
 
@@ -211,7 +211,6 @@ class MoonrakerApp:
             "/server/redirect",
             "/server/jsonrpc"
         ]
-        self.use_xheaders = config.getboolean("use_xheaders", True)
         self.max_upload_size = config.getint('max_upload_size', 1024)
         self.max_upload_size *= 1024 * 1024
 
@@ -283,14 +282,14 @@ class MoonrakerApp:
             return item
         item = pathlib.Path(path).expanduser().resolve()
         if not item.exists():
-            raise self.server.error(
+            raise ServerError(
                 f"Invalid path for option '{option}', "
                 f"{path} does not exist"
             )
         return item
 
     @property
-    def route_prefix(self):
+    def route_prefix(self) -> str:
         return self._route_prefix
 
     def parse_endpoint(self, http_path: str) -> str:
@@ -325,7 +324,7 @@ class MoonrakerApp:
         self, port: int, address: str, **kwargs
     ) -> Optional[HTTPServer]:
         args: Dict[str, Any]
-        args = dict(max_body_size=MAX_BODY_SIZE, xheaders=self.use_xheaders)
+        args = dict(max_body_size=MAX_BODY_SIZE)
         args.update(kwargs)
         svr = HTTPServer(self.mutable_router, **args)
         try:
@@ -375,7 +374,7 @@ class MoonrakerApp:
         http_path = api_def.http_path
         if http_path in self.registered_base_handlers:
             if not is_remote:
-                raise self.server.error(
+                raise ServerError(
                     f"Local endpoint '{endpoint}' already registered"
                 )
             return
@@ -442,7 +441,7 @@ class MoonrakerApp:
         if not self.server.is_debug_enabled():
             return
         if not endpoint.startswith("/debug"):
-            raise self.server.error(
+            raise ServerError(
                 "Debug Endpoints must be registered in the '/debug' path"
             )
         self.register_endpoint(
@@ -473,55 +472,65 @@ class MoonrakerApp:
         self.template_cache[asset_name] = asset_tmpl
         return asset_tmpl
 
-def _set_cors_headers(req_hdlr: tornado.web.RequestHandler) -> None:
-    request = req_hdlr.request
-    origin: Optional[str] = request.headers.get("Origin")
-    if origin is None:
-        return
-    req_hdlr.set_header("Access-Control-Allow-Origin", origin)
-    if req_hdlr.request.method == "OPTIONS":
-        req_hdlr.set_header(
-            "Access-Control-Allow-Methods",
-            "GET, POST, PUT, DELETE, OPTIONS"
-        )
-        req_hdlr.set_header(
-            "Access-Control-Allow-Headers",
-            "Origin, Accept, Content-Type, X-Requested-With, "
-            "X-CRSF-Token, Authorization, X-Access-Token, "
-            "X-Api-Key"
-        )
-        req_pvt_header = req_hdlr.request.headers.get(
-            "Access-Control-Request-Private-Network", None
-        )
-        if req_pvt_header == "true":
-            req_hdlr.set_header("Access-Control-Allow-Private-Network", "true")
-
-
 class AuthorizedRequestHandler(tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
-        self.auth_required: bool = True
         self.cors_enabled = False
+        self._conn_info = ConnInfo.from_request(self)
         self.is_closed = False
 
     def on_connection_close(self) -> None:
         self.is_closed = True
         super().on_connection_close()
 
+    @property
+    def need_auth(self) -> bool:
+        return True
+
+    @property
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
+
+    def _set_cors_headers(self) -> None:
+        origin: Optional[str] = self._conn_info.origin
+        if origin is None:
+            return
+        self.set_header("Access-Control-Allow-Origin", origin)
+        if self.request.method == "OPTIONS":
+            self.set_header(
+                "Access-Control-Allow-Methods",
+                "GET, POST, PUT, DELETE, OPTIONS"
+            )
+            self.set_header(
+                "Access-Control-Allow-Headers",
+                "Origin, Accept, Content-Type, X-Requested-With, "
+                "X-CRSF-Token, Authorization, X-Access-Token, "
+                "X-Api-Key"
+            )
+            req_pvt_header = self.request.headers.get(
+                "Access-Control-Request-Private-Network", None
+            )
+            if req_pvt_header == "true":
+                self.set_header("Access-Control-Allow-Private-Network", "true")
+
     def set_default_headers(self) -> None:
         if getattr(self, "cors_enabled", False):
-            _set_cors_headers(self)
+            self._set_cors_headers()
 
     async def prepare(self) -> None:
-        auth: AuthComp = self.server.lookup_component('authorization', None)
-        if auth is not None:
-            origin: Optional[str] = self.request.headers.get("Origin")
-            self.cors_enabled = await auth.check_cors(origin)
+        auth: Authorization = self.server.lookup_component('authorization')
+        if not self._conn_info.is_same_origin:
+            self.cors_enabled = await auth.check_cors(self._conn_info.origin)
             if self.cors_enabled:
-                _set_cors_headers(self)
-            self.current_user = await auth.authenticate_request(
-                self.request, self.auth_required
-            )
+                self._set_cors_headers()
+            else:
+                logging.debug(
+                    f"Origin mismatch detected.\n{self._conn_info}"
+                )
+                raise CORSError("Cross Origin Requests Forbidden", 403)
+        self.current_user = await auth.authenticate_request(
+            self.request, self._conn_info, self.need_auth
+        )
 
     def options(self, *args, **kwargs) -> None:
         # Enable CORS if configured
@@ -529,7 +538,7 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
             self.set_status(204)
             self.finish()
         else:
-            super(AuthorizedRequestHandler, self).options()
+            super().options()
 
     def get_associated_websocket(self) -> Optional[WebSocket]:
         # Return associated websocket connection if an id
@@ -554,49 +563,41 @@ class AuthorizedRequestHandler(tornado.web.RequestHandler):
         self.set_header("Content-Type", "application/json; charset=UTF-8")
         self.finish(jsonw.dumps({'error': err}))
 
+    def _handle_request_exception(self, e: BaseException) -> None:
+        if isinstance(e, ServerError):
+            err = tornado.web.HTTPError(e.status_code, str(e))
+            err.__cause__ = e
+            e = err
+        return super()._handle_request_exception(e)
+
+    def log_exception(
+        self,
+        typ: type[BaseException] | None,
+        value: BaseException | None,
+        tb: TracebackType | None
+    ) -> None:
+        # debug log the traceback of the exception arose from a ServerError
+        if value and isinstance(value, ServerError):
+            logging.debug(
+                "HTTP Request Error",
+                exc_info=(typ, value, tb)  # type: ignore
+            )
+        else:
+            super().log_exception(typ, value, tb)
+
+
 # Due to the way Python treats multiple inheritance its best
 # to create a separate authorized handler for serving files
-class AuthorizedFileHandler(tornado.web.StaticFileHandler):
-    def initialize(self,
-                   path: str,
-                   default_filename: Optional[str] = None
-                   ) -> None:
-        super(AuthorizedFileHandler, self).initialize(path, default_filename)
-        self.server: Server = self.settings['server']
-        self.cors_enabled = False
+class AuthorizedFileHandler(tornado.web.StaticFileHandler, AuthorizedRequestHandler):
+    def initialize(self, **kwargs) -> None:  # type: ignore
+        super().initialize(**kwargs)
+        if not hasattr(self, "server"):
+            # Standard super() doesn't reach the AuthorizedRequestHandler,
+            # force the call
+            super(tornado.web.StaticFileHandler, self).initialize()
 
-    def set_default_headers(self) -> None:
-        if getattr(self, "cors_enabled", False):
-            _set_cors_headers(self)
-
-    async def prepare(self) -> None:
-        auth: AuthComp = self.server.lookup_component('authorization', None)
-        if auth is not None:
-            origin: Optional[str] = self.request.headers.get("Origin")
-            self.cors_enabled = await auth.check_cors(origin)
-            if self.cors_enabled:
-                _set_cors_headers(self)
-            self.current_user = await auth.authenticate_request(
-                self.request, self._check_need_auth()
-            )
-
-    def options(self, *args, **kwargs) -> None:
-        # Enable CORS if configured
-        if self.cors_enabled:
-            self.set_status(204)
-            self.finish()
-        else:
-            super(AuthorizedFileHandler, self).options()
-
-    def write_error(self, status_code: int, **kwargs) -> None:
-        err = {'code': status_code, 'message': self._reason}
-        if 'exc_info' in kwargs:
-            err['traceback'] = "\n".join(
-                traceback.format_exception(*kwargs['exc_info']))
-        self.set_header("Content-Type", "application/json; charset=UTF-8")
-        self.finish(jsonw.dumps({'error': err}))
-
-    def _check_need_auth(self) -> bool:
+    @property
+    def need_auth(self) -> bool:
         if self.request.method != "GET":
             return True
         ext = os.path.splitext(self.request.path)[-1].lower()
@@ -611,12 +612,15 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         wrap_result: bool = True,
         content_type: Optional[str] = None
     ) -> None:
-        super(DynamicRequestHandler, self).initialize()
+        super().initialize()
         assert api_definition is not None
         self.api_defintion = api_definition
         self.wrap_result = wrap_result
         self.content_type = content_type
-        self.auth_required = api_definition.auth_required
+
+    @property
+    def need_auth(self) -> bool:
+        return self.api_defintion.auth_required
 
     # Converts query string values with type hints
     def _convert_type(self, value: str, hint: str) -> Any:
@@ -714,17 +718,10 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         transport = self.get_associated_websocket()
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
-        try:
-            ip = parse_ip_address(self.request.remote_ip)
-            result = await self.api_defintion.request(
-                args, req_type, transport, ip, self.current_user,
-                connection_closed=lambda: self.is_closed
-            )
-        except ServerError as e:
-            if self.server.is_verbose_enabled():
-                logging.exception("API Request Failure")
-            raise tornado.web.HTTPError(
-                e.status_code, reason=str(e)) from e
+        result = await self.api_defintion.request(
+            args, req_type, transport, self._conn_info, self.current_user,
+            connection_closed=lambda: self.is_closed
+        )
         if self.wrap_result:
             result = {'result': result}
         self._log_debug(f"HTTP Response::{req}", result)
@@ -738,9 +735,9 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         self.finish(result)
 
 class RPCHandler(AuthorizedRequestHandler, APITransport):
-    def initialize(self) -> None:
-        super(RPCHandler, self).initialize()
-        self.auth_required = False
+    @property
+    def need_auth(self) -> bool:
+        return False
 
     @property
     def transport_type(self) -> TransportType:
@@ -751,16 +748,16 @@ class RPCHandler(AuthorizedRequestHandler, APITransport):
         return self.current_user
 
     @property
-    def ip_addr(self) -> Optional[IPAddress]:
-        return parse_ip_address(self.request.remote_ip)
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     def screen_rpc_request(
         self, api_def: APIDefinition, req_type: RequestType, args: Dict[str, Any]
     ) -> None:
         if self.current_user is None and api_def.auth_required:
-            raise self.server.error("Unauthorized", 401)
+            raise ServerError("Unauthorized", 401)
         if api_def.endpoint == "objects/subscribe":
-            raise self.server.error(
+            raise ServerError(
                 "Subscriptions not available for HTTP transport", 404
             )
 
@@ -802,10 +799,7 @@ class FileRequestHandler(AuthorizedFileHandler):
         path = url_unescape(path, plus=False)
         file_manager: FileManager
         file_manager = self.server.lookup_component('file_manager')
-        try:
-            filename = await file_manager.delete_file(path)
-        except self.server.error as e:
-            raise tornado.web.HTTPError(e.status_code, str(e))
+        filename = await file_manager.delete_file(path)
         self.set_header("Content-Type", "application/json; charset=UTF-8")
         self.finish(jsonw.dumps({'result': filename}))
 
@@ -820,11 +814,7 @@ class FileRequestHandler(AuthorizedFileHandler):
             return
         file_manager: FileManager
         file_manager = self.server.lookup_component('file_manager')
-        try:
-            file_manager.check_reserved_path(self.absolute_path, False)
-        except self.server.error as e:
-            raise tornado.web.HTTPError(e.status_code, str(e))
-
+        file_manager.check_reserved_path(self.absolute_path, False)
         self.modified = self.get_modified_time()
         self.set_headers()
 
@@ -946,6 +936,18 @@ class FileRequestHandler(AuthorizedFileHandler):
     def _get_cached_version(cls, abs_path: str) -> Optional[str]:
         return None
 
+    @staticmethod
+    def _resolve_symlink_target(
+        absolute_path: str,
+        allowed_symlink_directories: list[str],
+        path_message: str,
+    ) -> str:
+        # Override _resolve_symlink_target introduced in Tornado 6.5.9
+        # to disable the symbolic link checks. Moonraker users very likely
+        # have symbolic links in their "gcodes" and "config" roots, we don't
+        # to introduce a regression forcing them to eliminate said links.
+        return os.path.realpath(absolute_path)
+
 @tornado.web.stream_request_body
 class FileUploadHandler(AuthorizedRequestHandler):
     def initialize(self,
@@ -953,7 +955,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
                    max_upload_size: int = MAX_BODY_SIZE
                    ) -> None:
         self.location_prefix = location_prefix
-        super(FileUploadHandler, self).initialize()
+        super().initialize()
         self.file_manager: FileManager = self.server.lookup_component(
             'file_manager')
         self.max_upload_size = max_upload_size
@@ -961,12 +963,12 @@ class FileUploadHandler(AuthorizedRequestHandler):
         self.parse_failed: bool = False
 
     async def prepare(self) -> None:
-        ret = super(FileUploadHandler, self).prepare()
+        ret = super().prepare()
         if ret is not None:
             await ret
         content_type: str = self.request.headers.get("Content-Type", "")
         logging.info(
-            f"Upload Request Received from {self.request.remote_ip}\n"
+            f"Upload Request Received from {self._conn_info.address}\n"
             f"Content-Type: {content_type}"
         )
         fm: FileManager = self.server.lookup_component("file_manager")
@@ -1034,11 +1036,7 @@ class FileUploadHandler(AuthorizedRequestHandler):
         form_args["current_user"] = self.current_user
         logging.debug(debug_msg)
         logging.info(f"Processing Uploaded File: {mp_fname}")
-        try:
-            result = await self.file_manager.finalize_upload(form_args)
-        except ServerError as e:
-            raise tornado.web.HTTPError(
-                e.status_code, str(e))
+        result = await self.file_manager.finalize_upload(form_args)
         # Return 201 and add the Location Header
         item: Dict[str, Any] = result.get('item', {})
         root: Optional[str] = item.get('root', None)
@@ -1070,27 +1068,22 @@ class FileUploadHandler(AuthorizedRequestHandler):
 # Default Handler for unregistered endpoints
 class AuthorizedErrorHandler(AuthorizedRequestHandler):
     async def prepare(self) -> None:
-        ret = super(AuthorizedErrorHandler, self).prepare()
+        ret = super().prepare()
         if ret is not None:
             await ret
         self.set_status(404)
         raise tornado.web.HTTPError(404)
 
+    def _check_origin(self, origin: str | None) -> None:
+        pass
+
     def check_xsrf_cookie(self) -> None:
         pass
 
-    def write_error(self, status_code: int, **kwargs) -> None:
-        err = {'code': status_code, 'message': self._reason}
-        if 'exc_info' in kwargs:
-            err['traceback'] = "\n".join(
-                traceback.format_exception(*kwargs['exc_info']))
-        self.set_header("Content-Type", "application/json; charset=UTF-8")
-        self.finish(jsonw.dumps({'error': err}))
-
 class RedirectHandler(AuthorizedRequestHandler):
-    def initialize(self) -> None:
-        super().initialize()
-        self.auth_required = False
+    @property
+    def need_auth(self) -> bool:
+        return False
 
     async def get(self, *args, **kwargs) -> None:
         url: Optional[str] = self.get_argument('url', None)
@@ -1100,67 +1093,68 @@ class RedirectHandler(AuthorizedRequestHandler):
             except jsonw.JSONDecodeError:
                 body_args = {}
             if 'url' not in body_args:
-                raise tornado.web.HTTPError(
-                    400, "No url argument provided")
+                raise tornado.web.HTTPError(400, "No url argument provided")
             url = body_args['url']
             assert url is not None
         # validate the url origin
-        auth: AuthComp = self.server.lookup_component('authorization', None)
-        if auth is None or not await auth.check_cors(url.rstrip("/")):
-            raise tornado.web.HTTPError(
-                400, f"Unauthorized URL redirect: {url}")
+        try:
+            parsed_url = urllib.parse.urlsplit(url)
+            _ = parsed_url.port
+        except ValueError:
+            raise tornado.web.HTTPError(400, "Invalid redirect URL")
+        if (
+            parsed_url.scheme not in ("http", "https") or
+            not parsed_url.hostname or parsed_url.username is not None
+        ):
+            raise tornado.web.HTTPError(400, "Invalid redirect URL")
+        prefix = f"{parsed_url.scheme}://{parsed_url.netloc}"
+        auth: Authorization = self.server.lookup_component('authorization')
+        if not await auth.check_cors(prefix):
+            raise tornado.web.HTTPError(400, f"Unauthorized URL redirect: {url}")
         self.redirect(url)
 
 class WelcomeHandler(tornado.web.RequestHandler):
     def initialize(self) -> None:
         self.server: Server = self.settings['server']
+        self._conn_info = ConnInfo.from_request(self)
+
+    @property
+    def conn_info(self) -> ConnInfo:
+        return self._conn_info
 
     async def get(self) -> None:
         summary: List[str] = []
-        auth: AuthComp = self.server.lookup_component("authorization", None)
-        if auth is not None:
-            try:
-                await auth.authenticate_request(self.request)
-            except tornado.web.HTTPError:
-                authorized = False
-            else:
-                authorized = True
-            if authorized:
-                summary.append(
-                    "Your device is authorized to access Moonraker's API."
-                )
-            else:
-                summary.append(
-                    "Your device is not authorized to access Moonraker's API. "
-                    "This is normal if you intend to use API Key "
-                    "authentication or log in as an authenticated user.  "
-                    "Otherwise you need to add your IP address to the "
-                    "'trusted_clients' option in the [authorization] section "
-                    "of moonraker.conf."
-                )
-            cors_enabled = auth.cors_enabled()
-            if cors_enabled:
-                summary.append(
-                    "CORS is enabled.  Cross origin requests will be allowed "
-                    "for origins that match one of the patterns specified in "
-                    "the 'cors_domain' option of the [authorization] section."
-                )
-            else:
-                summary.append(
-                    "All cross origin requests will be blocked by the browser. "
-                    "The 'cors_domains' option in [authorization] must be  "
-                    "configured to enable CORS."
-                )
+        auth: Authorization = self.server.lookup_component("authorization")
+        try:
+            await auth.authenticate_request(self.request, self._conn_info)
+        except ServerError:
+            authorized = False
         else:
             authorized = True
-            cors_enabled = False
+        if authorized:
             summary.append(
-                "The [authorization] component is not enabled in "
-                "moonraker.conf.  All connections will be considered trusted."
+                "Your device is authorized to access Moonraker's API."
             )
+        else:
             summary.append(
-                "All cross origin requests will be blocked by the browser.  "
-                "The [authorization] section in moonraker.conf must be "
+                "Your device is not authorized to access Moonraker's API. "
+                "This is normal if you intend to use API Key "
+                "authentication or log in as an authenticated user.  "
+                "Otherwise you need to add your IP address to the "
+                "'trusted_clients' option in the [authorization] section "
+                "of moonraker.conf."
+            )
+        cors_enabled = auth.cors_enabled()
+        if cors_enabled:
+            summary.append(
+                "CORS is enabled.  Cross origin requests will be allowed "
+                "for origins that match one of the patterns specified in "
+                "the 'cors_domain' option of the [authorization] section."
+            )
+        else:
+            summary.append(
+                "CORS is disabled, all cross origin requests will be denied. "
+                "The 'cors_domains' option in [authorization] must be  "
                 "configured to enable CORS."
             )
         kconn: Klippy = self.server.lookup_component("klippy_connection")
@@ -1180,7 +1174,7 @@ class WelcomeHandler(tornado.web.RequestHandler):
         svc_info = machine.get_moonraker_service_info()
         sudo_req_msg = "<br/>".join(machine.sudo_request_messages)
         context: Dict[str, Any] = {
-            "remote_ip": self.request.remote_ip,
+            "remote_ip": self._conn_info.address,
             "authorized": authorized,
             "cors_enabled": cors_enabled,
             "version": self.server.get_app_args()["software_version"],
