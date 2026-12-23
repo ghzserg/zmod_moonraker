@@ -164,7 +164,10 @@ class Authorization:
 
         # Get allowed hosts and cors domains
         self.allowed_hosts: List[str] = []
-        self.cors_domains: List[str] = []
+        # Z-Mod Link: домен разрешён с портом и без него.
+        self.cors_domains: List[str] = [
+            r"https?://[a-zA-Z0-9_-]+\.zmod\.link(?::[0-9]+)?"
+        ]
         for option_name in ("cors_domains", "allowed_hosts"):
             container = getattr(self, option_name)
             for domain in config.getlist(option_name, []):
